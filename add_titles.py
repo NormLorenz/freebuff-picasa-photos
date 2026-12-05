@@ -3,10 +3,11 @@
 Stamp the Windows "Title" photo property (EXIF XPTitle) onto JPEG images.
 
 For every .jpg/.jpeg file under the data folder (recursively):
-  * read the exact string stored in the XPTitle tag (40091, UTF-16LE)
+  * read the exact string stored in the XPTitle tag (40091, UTF-16LE), or the
+    XMP / IPTC title when that tag is missing
   * if the property is missing or blank, leave the file untouched
   * otherwise extend the bottom of the photo with a caption band and draw the
-    title there, picking the largest font size that fits the amount of text
+    title there, wrapped at a fixed font size so the band grows with the text
   * write a private EXIF tag so later runs know the caption was already added
 
 Usage:
@@ -27,6 +28,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from xml.etree import ElementTree
 
 try:
     from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -44,6 +46,21 @@ GPS_IFD_TAG = 0x8825
 INTEROP_IFD_TAG = 0xA005
 EXIF_PIXEL_X_TAG = 0xA002
 EXIF_PIXEL_Y_TAG = 0xA003
+
+# Windows shows the Title from XPTitle, but Picasa, Lightroom and friends only
+# write XMP or IPTC, so those are used as fallbacks when the tag is absent.
+IPTC_RESOURCE = 0x0404  # Photoshop IRB resource that holds the IPTC-IIM block
+IPTC_OBJECT_NAME = (2, 5)  # "Object name" / Title
+IPTC_CAPTION = (2, 120)  # "Caption/Abstract" / Description
+
+XMP_RDF = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"
+XMP_DC = "{http://purl.org/dc/elements/1.1/}"
+XMP_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
+
+# Photoshop APP13 marker: b"Photoshop 3.0\0" header + 8BIM resource blocks.
+PHOTOSHOP_HEADER = b"Photoshop 3.0\x00"
+MAX_JPEG_SEGMENT = 65533
+XMP_OVERHEAD = 29  # b"http://ns.adobe.com/xap/1.0/\0"
 
 # Private tag 0xC7A0 is unused by the EXIF/TIFF specs, so it is safe to use as
 # the "this photo already has its caption" marker. Storing it inside the file
@@ -152,16 +169,118 @@ def decode_xp_string(raw: object) -> str | None:
     else:
         return None
 
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return normalize_title(text)
+
+
+def normalize_title(text: str | None) -> str | None:
+    """Collapse line endings and reject blank values, whatever the source."""
+    if not text:
+        return None
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
     return text if text.strip() else None
 
 
-def read_title(exif: Image.Exif) -> str | None:
+def exif_title(exif: Image.Exif) -> str | None:
     try:
         raw = exif.get(XPTITLE_TAG)
     except Exception:
         return None
     return decode_xp_string(raw)
+
+
+def xmp_property_text(root: ElementTree.Element, name: str) -> str | None:
+    """Read a dc:* property, preferring the xml:lang="x-default" entry."""
+    first: str | None = None
+    for prop in root.iter(XMP_DC + name):
+        for item in prop.iter(XMP_RDF + "li"):
+            text = "".join(item.itertext())
+            if not text.strip():
+                continue
+            if item.get(XMP_LANG) in (None, "x-default"):
+                return text
+            if first is None:
+                first = text
+    return first
+
+
+def xmp_title(xmp: bytes | None) -> str | None:
+    """Return dc:title from an XMP packet, falling back to dc:description."""
+    if not xmp:
+        return None
+    if isinstance(xmp, str):
+        xmp = xmp.encode("utf-8", "replace")
+    try:
+        root = ElementTree.fromstring(xmp.strip().rstrip(b"\x00"))
+    except (ElementTree.ParseError, ValueError):
+        return None
+    for name in ("title", "description"):
+        text = normalize_title(xmp_property_text(root, name))
+        if text:
+            return text
+    return None
+
+
+def parse_iptc(block: bytes) -> dict[tuple[int, int], bytes]:
+    """Split an IPTC-IIM block into {(record, dataset): raw value}."""
+    values: dict[tuple[int, int], bytes] = {}
+    pos = 0
+    while pos + 5 <= len(block):
+        if block[pos] != 0x1C:  # every dataset starts with the 0x1C marker
+            pos += 1
+            continue
+        record, dataset = block[pos + 1], block[pos + 2]
+        length = int.from_bytes(block[pos + 3:pos + 5], "big")
+        pos += 5
+        if length & 0x8000:  # extended length: the size follows as an integer
+            count = length & 0x7FFF
+            length = int.from_bytes(block[pos:pos + count], "big")
+            pos += count
+        values[(record, dataset)] = block[pos:pos + length]
+        pos += length
+    return values
+
+
+def decode_iptc_text(raw: bytes | None) -> str | None:
+    if not raw:
+        return None
+    for encoding in ("utf-8", "cp1252", "latin-1"):
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        text = normalize_title(text)
+        if text:
+            return text
+    return None
+
+
+def iptc_title(photoshop: dict[int, object] | None) -> str | None:
+    """Read ObjectName (2:05) or Caption/Abstract (2:120) from the IPTC block."""
+    if not photoshop:
+        return None
+    block = photoshop.get(IPTC_RESOURCE)
+    if isinstance(block, dict):  # Pillow reports some resources as {"data": ...}
+        block = block.get("data")
+    if not isinstance(block, (bytes, bytearray)):
+        return None
+    values = parse_iptc(bytes(block))
+    for key in (IPTC_OBJECT_NAME, IPTC_CAPTION):
+        text = decode_iptc_text(values.get(key))
+        if text:
+            return text
+    return None
+
+
+def read_title(
+    exif: Image.Exif,
+    xmp: bytes | None = None,
+    photoshop: dict[int, object] | None = None,
+) -> str | None:
+    """Find the photo's Title: EXIF XPTitle, then XMP, then IPTC."""
+    for text in (exif_title(exif), xmp_title(xmp), iptc_title(photoshop)):
+        if text:
+            return text
+    return None
 
 
 def already_stamped(exif: Image.Exif) -> bool:
@@ -218,39 +337,9 @@ def wrap_text(text: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont, max
     return lines or [""]
 
 
-def ellipsize(line: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont, max_width: float) -> str:
-    suffix = "…"
-    while line and text_width(font, line + suffix) > max_width:
-        line = line[:-1]
-    return (line.rstrip() + suffix) if line else suffix
-
-
-def fit_caption(
-    text: str,
-    font_path: str | None,
-    max_width: float,
-    max_height: float,
-    max_size: int,
-    min_size: int,
-) -> tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, list[str], int, int, int]:
-    """Pick the largest font size whose wrapped text fits the band."""
-    for size in range(max_size, min_size - 1, -1):
-        font = load_font(size, font_path)
-        lines = wrap_text(text, font, max_width)
-        line_height, spacing = line_metrics(font, size)
-        total = len(lines) * line_height + (len(lines) - 1) * spacing
-        if total <= max_height:
-            return font, lines, size, line_height, spacing
-
-    # Even the smallest size is too tall: trim and add an ellipsis.
-    font = load_font(min_size, font_path)
-    lines = wrap_text(text, font, max_width)
-    line_height, spacing = line_metrics(font, min_size)
-    max_lines = max(1, int((max_height + spacing) // (line_height + spacing)))
-    if len(lines) > max_lines:
-        lines = lines[:max_lines]
-        lines[-1] = ellipsize(lines[-1], font, max_width)
-    return font, lines, min_size, line_height, spacing
+def caption_font_size(width: int) -> int:
+    """The one font size used for every caption, whatever the title length."""
+    return max(12, round(width * 0.026))
 
 
 def layout_caption(text: str, size: tuple[int, int], font_path: str | None) -> dict[str, object]:
@@ -258,13 +347,12 @@ def layout_caption(text: str, size: tuple[int, int], font_path: str | None) -> d
     pad_x = max(14, round(width * 0.05))
     pad_y = max(10, round(height * 0.02))
     max_text_width = max(1, width - 2 * pad_x)
-    max_text_height = max(1, round(height * 0.35))
-    max_size = max(12, round(width * 0.045))
-    min_size = min(max(9, round(width * 0.011)), max_size)
+    font_size = caption_font_size(width)
 
-    font, lines, _size, line_height, spacing = fit_caption(
-        text, font_path, max_text_width, max_text_height, max_size, min_size
-    )
+    # Wrap at the fixed size; the band grows to fit the lines that result.
+    font = load_font(font_size, font_path)
+    lines = wrap_text(text, font, max_text_width)
+    line_height, spacing = line_metrics(font, font_size)
     block_height = len(lines) * line_height + (len(lines) - 1) * spacing
     return {
         "font": font,
@@ -328,6 +416,25 @@ def find_jpegs(root: Path) -> list[Path]:
     )
 
 
+def photoshop_app13(photoshop: dict[int, object] | None) -> bytes:
+    """Rebuild the APP13 marker so IPTC and the other IRB blocks survive."""
+    if not photoshop:
+        return b""
+    blocks = b""
+    for resource_id, value in photoshop.items():
+        data = value.get("data") if isinstance(value, dict) else value
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            continue
+        blocks += b"8BIM" + int(resource_id).to_bytes(2, "big") + b"\x00\x00"
+        blocks += len(data).to_bytes(4, "big") + bytes(data)
+        if len(data) % 2:
+            blocks += b"\x00"
+    segment_length = 2 + len(PHOTOSHOP_HEADER) + len(blocks)
+    if not blocks or segment_length > MAX_JPEG_SEGMENT:
+        return b""
+    return b"\xff\xed" + segment_length.to_bytes(2, "big") + PHOTOSHOP_HEADER + blocks
+
+
 def write_jpeg(
     img: Image.Image,
     path: Path,
@@ -335,6 +442,8 @@ def write_jpeg(
     icc_profile: bytes | None,
     dpi: tuple[float, float] | None,
     quality: int,
+    xmp: bytes | None = None,
+    photoshop: dict[int, object] | None = None,
 ) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.stem}-", suffix=".jpg")
     os.close(fd)
@@ -349,6 +458,11 @@ def write_jpeg(
             params["icc_profile"] = icc_profile
         if dpi and dpi[0] and dpi[1]:
             params["dpi"] = dpi
+        if xmp and len(xmp) <= MAX_JPEG_SEGMENT - XMP_OVERHEAD:
+            params["xmp"] = xmp
+        extra = photoshop_app13(photoshop)
+        if extra:
+            params["extra"] = extra
         img.save(tmp_path, **params)
         os.replace(tmp_path, path)
     except BaseException:
@@ -366,7 +480,9 @@ def process_file(path: Path, *, force: bool, dry_run: bool, quality: int, font_p
         if not force and already_stamped(exif):
             return "already", None
 
-        title = read_title(exif)
+        xmp = src.info.get("xmp")
+        photoshop = src.info.get("photoshop")
+        title = read_title(exif, xmp, photoshop)
         if title is None:
             return "no-title", None
         if dry_run:
@@ -395,7 +511,16 @@ def process_file(path: Path, *, force: bool, dry_run: bool, quality: int, font_p
         update_exif(exif, exif_ifd, canvas.size)
         exif_bytes = exif.tobytes()
 
-    write_jpeg(canvas, path, exif_bytes, icc_profile, dpi, quality)  # type: ignore[arg-type]
+    write_jpeg(  # type: ignore[arg-type]
+        canvas,
+        path,
+        exif_bytes,
+        icc_profile,
+        dpi,
+        quality,
+        xmp=xmp,
+        photoshop=photoshop,
+    )
     return "stamped", title
 
 

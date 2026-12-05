@@ -16,10 +16,13 @@ centered and wrapped. Photos with no title are left untouched.
 - Recursively finds `.jpg` / `.jpeg` files (any letter case) in the given folder.
 - Reads the `XPTitle` tag with Pillow and decodes it as UTF‑16LE, the same
   encoding Windows uses, so accents, CJK and emoji survive intact.
-- Skips the file if the tag is missing, empty, or only whitespace.
+- If `XPTitle` is absent — as with photos written by Picasa, Lightroom or other
+  editors — the title is taken from XMP (`dc:title`, then `dc:description`) and
+  finally from IPTC (`ObjectName`, then `Caption/Abstract`).
+- Skips the file if none of those is present, or the value is empty/whitespace.
 - Grows the canvas downwards (the original pixels are not resized or cropped)
   and centers the title in a white band with near‑black text.
-- Keeps ICC color profile, DPI and all other EXIF metadata, and accounts for
+- Keeps ICC color profile, DPI, EXIF, XMP and IPTC metadata, and accounts for
   EXIF orientation (the saved image is physically upright, so orientation is
   reset to `1`).
 - Marks processed files with a private EXIF tag (`0xC7A0` = `title-stamp/1`), so
@@ -105,6 +108,7 @@ The script exits with status `1` if any file failed, `0` otherwise.
 - A title containing characters that the chosen font lacks (for example
   emoji + Japanese in one title) may show as empty boxes. Pick a font that
   covers those characters with `--font`.
-- Only EXIF `XPTitle` is read. Titles stored in XMP only are not picked up.
+- The title is looked up in EXIF `XPTitle` first, then XMP, then IPTC. A title
+  that lives only in a sidecar file (`photo.xmp`) is not picked up.
 - Re-running `--force` on an already stamped file stacks captions; the marker is
   the only thing that prevents this.
