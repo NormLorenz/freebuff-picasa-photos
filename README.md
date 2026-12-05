@@ -83,6 +83,11 @@ To caption a different folder, pass it as the first argument:
 python add_titles.py "D:/Photos/Holiday"
 ```
 
+Quote the path when it contains spaces (`"G:/My Drive/Pictures/2024-03-09"`).
+Without quotes the shell splits it into several arguments; the script rejoins
+those when they form an existing folder, otherwise it reports the folder as
+not found and reminds you to quote the path. Forward slashes work on Windows.
+
 ## Options
 
 | Option | Meaning |

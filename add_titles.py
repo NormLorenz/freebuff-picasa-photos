@@ -16,6 +16,10 @@ Usage:
     python add_titles.py --dry-run        # report only, change nothing
     python add_titles.py --force          # re-stamp even marked files
 
+Quote the folder path when it contains spaces; otherwise the shell splits it
+into several arguments. Unquoted pieces are joined back together when they
+happen to form an existing folder.
+
 Requires Pillow:  python -m pip install Pillow
 """
 
@@ -588,10 +592,21 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(errors="replace")
         sys.stderr.reconfigure(errors="replace")
 
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        if any(arg.startswith("-") for arg in extra):
+            parser.error("unrecognized arguments: " + " ".join(extra))
+        # An unquoted folder path is split on its spaces before the script
+        # runs, so put it back together again.
+        args.data = " ".join([args.data, *extra])
+
     root = Path(args.data).expanduser()
     if not root.is_dir():
-        sys.exit(f"Data folder not found: {root}")
+        sys.exit(
+            f"Data folder not found: {root}\n"
+            'If the path contains spaces, wrap it in quotes:  python add_titles.py "G:/My Photos"'
+        )
 
     font_path = resolve_font(args.font)
     if font_path is None:
