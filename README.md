@@ -340,3 +340,6 @@ README.md
 
 The database `.agents/skills/export-files/files.db` is created on the first
 run.
+
+TODO:
+- Ignore all .picasa.ini files
